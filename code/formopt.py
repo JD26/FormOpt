@@ -1930,6 +1930,7 @@ class Velocity:
         dim: int,
         domain: Mesh,
         space: FunctionSpace,
+        tht: Function,
         biform: Callable[[Argument, Argument], Tuple[Expr, bool]],
         S0: Expr,
         S1: Expr,
@@ -1947,6 +1948,8 @@ class Velocity:
             Problem domain.
         space : FunctionSpace
             Space of functions.
+        tht : Function
+            Velocity function.
         biform : Callable[[Argument, Argument], Tuple[Expr, bool]]
             Bilinear form method of a subclass of Model.
         S0 : Expr
@@ -1954,121 +1957,111 @@ class Velocity:
         S1 : Expr
             S1 component of the shape derivative.
         """
+
+        self.tht = tht
 
         th = TrialFunction(space)
         xi = TestFunction(space)
         dx = Measure("dx", domain=domain)
 
         b, dirbc = biform(th, xi)
-
         self.biform = form(b)
         self.liform = form(-(dot(S0, xi) + inner(S1, grad(xi))) * dx)
-        self.bc = None
+        self.bc = self._velocity_bcs(dirbc, domain, space, dim)
+        self._setup_solver(domain.comm)
 
-        if dirbc == True:
-            # Homogeneous Dirichlet boundary condition on the whole boundary
-            # Recall that domain dimension = velocity rank
-            self.bc = homogeneous_boundary(domain, space, dim, dim)
-        elif isinstance(dirbc, tuple):
-            # Homogeneous Dirichlet boundary condition on a subset of the boundary.
-            # dirbc is a tuple with two components,
-            # boundary tags and a list of marks. For instance,
-            # dirbc = (tags, [mark0, mark1])
-            self.bc = homogeneous_dirichlet(domain, space, dirbc[0], dirbc[1], dim)
-        else:
-            # By defult,
-            # homogeneous Neumann boundary condition on the whole boundary
-            self.bc = []
-
-        self.solver = build_solver(domain, self.biform, self.bc)
-
-    def run(self, theta: Function) -> None:
+    def run(self) -> None:
         """
-        Solves the velocity equation.
-        Only the linear part must be updated.
+        Solve the velocity equation.
+        
+        The matrix and the solver were created once in _setup_solver().
+        Here, only the right-hand side is re-assembled,
+        with the current values of S0 and S1,
+        which depent on phi, the states, the adjoints, and,
+        if there are constraints, the Lagrange multipliers.
+
+        **Steps:**
+
+        1. Set the right-hand side vector to zero, including
+           ghost entries (assembly adds to existing values).
+        2. Assemble the right-hand side.
+        3. Apply the Dirichlet conditions (lifting, ghost
+           update and set_bc).
+        4. Solve with CG, starting from the previous velocity,
+           and overwrite self.tht with the new velocity.
+        5. Update the ghost values of self.tht.
         """
 
-        L = assemble_vector(self.liform)
-        apply_lifting(L, [self.biform], [self.bc])
-        L.ghostUpdate(addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
-        set_bc(L, self.bc)
+        with self.b.localForm() as loc_b:
+            loc_b.set(0)
+        assemble_vector(self.b, self.liform)
+        
+        apply_lifting(self.b, [self.biform], [self.bc])
+        self.b.ghostUpdate(
+            addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE
+        )
+        set_bc(self.b, self.bc)
 
-        self.solver.solve(L, theta.x.petsc_vec)
-        theta.x.scatter_forward()
+        self.solver.solve(self.b, self.tht.x.petsc_vec)
+        self.tht.x.scatter_forward()
 
-
-class Velocity_Mixed:
-    """
-    This class build and solve the velocity equation.
-
-    Attributes
-    ----------
-    biform : Form
-        Bilinear form.
-    liform : Form
-        Linear functional.
-    bc : List[DirichletBC]
-        List with the homogeneous Dirichlet condition.
-    solver : PETSc.KSP
-        Krylov Subspace Solver
-
-    Methods
-    -------
-    run(theta: Function) -> None
-        Solves the velocity equation.
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        domain: Mesh,
-        space: FunctionSpace,
-        biform: Callable[[Argument, Argument], Tuple[Expr, bool]],
-        S0: Expr,
-        S1: Expr,
-        dx: Measure,
-    ) -> None:
+    def _setup_solver(self, comm: MPI.Comm) -> None:
         """
-        Sets up the linear system for the velocity.
-        Since the bilinear part remains unchanged,
-        it is compiled here.
+        Create the PETSc objects once: the system matrix, the
+        right-hand side vector, and the Krylov solver.
+
+        The bilinear form does not change during the optimization,
+        so the matrix is assembled here only once
+        with the Dirichlet conditions.
+        The class method run() only re-assembles the right-hand side.
+        The previous velocity is used as initial guess. 
+
+        *Note on the choice of the solver:*
+        The bilinear forms defined in the models are
+        symmetric positive definite, and DOLFINx applies the Dirichlet
+        conditions symmetrically (rows and columns),
+        so the matrix is SPD (symmetric positive definite).
+        Conjugate Gradient (CG) is the natural Krylov method for
+        SPD systems: it uses short recurrences, so it needs less memory
+        and less work per iteration than GMRES, which stores and
+        orthogonalizes a growing Krylov basis.
+        HYPRE (BoomerAMG) provides the preconditioner.
+        If a model defines a non-symmetric bilinear form, CG is no
+        longer valid and GMRES must be used instead.       
 
         Parameters
         ----------
-        dim : int
-            Domain dimension.
-        domain : Mesh
-            Problem domain.
-        space : FunctionSpace
-            Space of functions.
-        biform : Callable[[Argument, Argument], Tuple[Expr, bool]]
-            Bilinear form method of a subclass of Model.
-        S0 : Expr
-            S0 component of the shape derivative.
-        S1 : Expr
-            S1 component of the shape derivative.
+        comm : MPI.Comm
+            MPI communicator of the domain.
         """
 
-        th = TrialFunction(space)
-        xi = TestFunction(space)
+        self.A = assemble_matrix(self.biform, self.bc)
+        self.A.assemble()
+        self.b = create_vector(self.liform)
 
-        self.biform, dirbc = biform(th, xi)
+        self.solver = PETSc.KSP().create(comm)
+        self.solver.setOperators(self.A)
+        self.solver.setType(PETSc.KSP.Type.CG)
+        self.solver.getPC().setType(PETSc.PC.Type.HYPRE)
+        self.solver.setTolerances(rtol=1e-6, atol=1e-10, max_it=1000)
+        self.solver.setInitialGuessNonzero(True)
 
-        self.bc = None
+    def _velocity_bcs(self, dirbc, domain, space, dim):
+        
+        # True or False: theta = 0 on the whole boundary (H_0^1)
+        # or no condition, i.e. natural homogeneous Neumann (H^1)
+        if isinstance(dirbc, bool):
+            return homogeneous_boundary(domain, space, dim, dim) if dirbc else []
 
-        if dirbc == True:
-            self.bc = homogeneous_boundary(domain, space, dim, dim)
-        else:
-            self.bc = []
+        # (tags, marks): theta = 0 only on the facets with those marks
+        if isinstance(dirbc, tuple) and len(dirbc) == 2:
+            tags, marks = dirbc
+            return homogeneous_dirichlet(domain, space, tags, marks, dim)
 
-        self.liform = -(dot(S0, xi) + inner(S1, grad(xi))) * dx((1, 2))
-
-    def run(self, theta: Function) -> None:
-        """
-        Solves the velocity equation.
-        Only the linear part must be updated.
-        """
-        basic_solver(form(self.biform), form(self.liform), self.bc, theta)
+        raise TypeError(
+            "bilinear_form must return True, False or (boundary_tags, marks); "
+            f"got {dirbc!r}."
+        )
 
 
 class Level:
@@ -2361,7 +2354,6 @@ class Reinit:
         # self.problem = create_solver(form(a), form(L), [], self.uh)
 
         # Explicit Euler weak formulation
-        a0 = u * new_v * dx
         L0 = self.dt * sign_phi_ini * new_v * dx
         L0 += (self.phi_ini - self.dt * H(grad(self.phi_ini))) * new_v * dx
         # Add diffusion
@@ -2392,6 +2384,9 @@ class Reinit:
         self.phi_ini.x.array[:] = self.phi.x.array[:]
         self.phi_prev.x.array[:] = self.phi.x.array[:] 
         
+		# ini guess iter solver
+        self.uh.x.array[:] = self.phi.x.array[:]
+        
         self._solve(self.L0)
         self.phi.x.array[:] = self.uh.x.array[:]
 
@@ -2409,6 +2404,9 @@ class Reinit:
         self.solver.setType(PETSc.KSP.Type.GMRES)
         self.solver.getPC().setType(PETSc.PC.Type.HYPRE)
         self.solver.setTolerances(rtol=1e-6, atol=1e-10, max_it=1000)
+        
+        # ini guess iter solver
+        self.solver.setInitialGuessNonzero(True) 
 
     def _solve(self, L: Form) -> None:
         self.A.zeroEntries()
@@ -2858,7 +2856,7 @@ def dir_extension_from(
 
     Parameters
     ---------
-    comm : MPI.Comm.
+    comm : MPI.Comm
         Communicator.
     domain : Mesh
         Problem domain.
@@ -3490,7 +3488,7 @@ def runDP(
     nDJ = form((model.bilinear_form(tht, tht))[0])
 
     # To calculate the velocity field
-    cls_vlty = Velocity(dim, domain, sp_vlty, model.bilinear_form, S0, S1)
+    cls_vlty = Velocity(dim, domain, sp_vlty, tht, model.bilinear_form, S0, S1)
 
     # To calculate the level set function
     cls_lset = Level(domain, sp_lset, phi, tht, diam2, smooth)
@@ -3535,7 +3533,7 @@ def runDP(
     if nbr_to_ev_qs > 0:
         qs_eval = global_scalar_list(to_ev_qs, comm)
 
-    cls_vlty.run(tht)
+    cls_vlty.run()
     nder = global_scalar(nDJ, comm, np.sqrt)
 
     if rank == 0:
@@ -3636,7 +3634,7 @@ def runDP(
             if nbr_to_ev_qs:
                 qs_eval = global_scalar_list(to_ev_qs, comm)
 
-            cls_vlty.run(tht)
+            cls_vlty.run()
 
             nder = global_scalar(nDJ, comm, np.sqrt)
 
@@ -3835,7 +3833,7 @@ def runTP(
         # Derivative norm
         nDJ = form((model.bilinear_form(tht, tht))[0])
         # To calculate the velocity field
-        cls_vlty = Velocity(dim, domain, sp_vlty, model.bilinear_form, S0, S1)
+        cls_vlty = Velocity(dim, domain, sp_vlty, tht, model.bilinear_form, S0, S1)
         # To calculate the level set function
         cls_lset = Level(domain, sp_lset, phi, tht, diam2, smooth)
         # Reinitialization
@@ -3912,7 +3910,7 @@ def runTP(
         comm.barrier()
 
     if rank == 0:
-        cls_vlty.run(tht)
+        cls_vlty.run()
         nder = global_scalar(nDJ, MPI.COMM_SELF, np.sqrt)
         lset_steps, lset_end = lsearch.get(nder)
 
@@ -3985,7 +3983,7 @@ def runTP(
             comm.barrier()
 
         if rank == 0:
-            cls_vlty.run(tht)
+            cls_vlty.run()
             nder = global_scalar(nDJ, MPI.COMM_SELF, np.sqrt)
             lset_steps, lset_end = lsearch.get(nder)
 
@@ -4163,7 +4161,7 @@ def runMP(
         # Derivative norm
         nDJ = form((model.bilinear_form(tht, tht))[0])
         # To calculate the velocity field
-        cls_vlty = Velocity(dim, domain, sp_vlty, model.bilinear_form, S0, S1)
+        cls_vlty = Velocity(dim, domain, sp_vlty, tht, model.bilinear_form, S0, S1)
         # To calculate the level set function
         cls_lset = Level(domain, sp_lset, phi, tht, diam2, smooth)
         # Reinicialization
@@ -4223,7 +4221,7 @@ def runMP(
         comm.barrier()
 
     if color == 0:
-        cls_vlty.run(tht)
+        cls_vlty.run()
         nder = global_scalar(nDJ, sub_comm, np.sqrt)
 
         if rank == 0:
@@ -4309,7 +4307,7 @@ def runMP(
             comm.barrier()
 
         if color == 0:
-            cls_vlty.run(tht)
+            cls_vlty.run()
             nder = global_scalar(nDJ, sub_comm, np.sqrt)
 
             if rank == 0:
