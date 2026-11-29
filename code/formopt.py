@@ -2322,22 +2322,22 @@ class Reinit:
         diam2 : float
             Square of the mesh diameter.
         """
-
+        
+        self.phi = phi
+        
         self.dt = const(domain, 0.0)
         dx = Measure("dx", domain=domain)
-
+        
         self.phi_ini = Function(space)
         self.phi_prev = Function(space)
-
         self.uh = Function(space)
-        self.w = Function(space)
 
         # Sign function
         sign_phi_ini = self.phi_ini / sqrt(self.phi_ini**2 + diam2)
         # Hamiltonian
         H = lambda p: sign_phi_ini * sqrt(dot(p, p))
         # Gradient of H
-        GradH = lambda p: sign_phi_ini * p / sqrt(dot(p, p))
+        GradH = lambda p: sign_phi_ini * p / sqrt(dot(p, p) + 1e-12)
 
         u = TrialFunction(space)
         v = TestFunction(space)
@@ -2358,7 +2358,7 @@ class Reinit:
             (self.dt / 2.0) * diam2 * dot(grad(self.phi_prev - 3.0 * phi), grad(v)) * dx
         )
 
-        self.problem = create_solver(form(a), form(L), [], self.uh)
+        # self.problem = create_solver(form(a), form(L), [], self.uh)
 
         # Explicit Euler weak formulation
         a0 = u * new_v * dx
@@ -2366,10 +2366,15 @@ class Reinit:
         L0 += (self.phi_ini - self.dt * H(grad(self.phi_ini))) * new_v * dx
         # Add diffusion
         L0 -= self.dt * diam2 * dot(grad(self.phi_ini), grad(v)) * dx
+        
+        self.a = form(a)
+        self.L0 = form(L0)
+        self.L = form(L)
 
-        self.problem0 = create_solver(form(a0), form(L0), [], self.uh)
+        # self.problem0 = create_solver(form(a0), form(L0), [], self.uh)
+        self._setup_solver(domain.comm)
 
-    def run(self, phi: Function, steps: int, tend: float) -> None:
+    def run(self, steps: int, tend: float) -> None:
         """
         Run the iterative method over a fixed number of time steps.
         The solver for the first iteration is called only once,
@@ -2377,8 +2382,6 @@ class Reinit:
 
         Parameters
         ----------
-        phi : Function
-            Level set function.
         steps : int
             Number of time steps.
         tend : float
@@ -2386,16 +2389,42 @@ class Reinit:
         """
 
         self.dt.value = tend / steps
-        self.phi_ini.interpolate(phi)
+        self.phi_ini.x.array[:] = self.phi.x.array[:]
+        self.phi_prev.x.array[:] = self.phi.x.array[:] 
+        
+        self._solve(self.L0)
+        self.phi.x.array[:] = self.uh.x.array[:]
 
-        self.problem0.solve()
-        self.phi_prev.x.array[:] = self.uh.x.array[:]
+        for _ in range(steps-1):
+            self._solve(self.L)
+            self.phi_prev.x.array[:] = self.phi.x.array[:]
+            self.phi.x.array[:] = self.uh.x.array[:]
+            
+    def _setup_solver(self, comm: MPI.Comm) -> None:
+        
+        self.A = create_matrix(self.a)
+        self.b = create_vector(self.L)
 
-        for _ in range(steps):
-            self.w.x.array[:] = phi.x.array[:]
-            self.problem.solve()
-            phi.x.array[:] = self.uh.x.array[:]
-            self.phi_prev.x.array[:] = self.w.x.array[:]
+        self.solver = PETSc.KSP().create(comm)
+        self.solver.setType(PETSc.KSP.Type.GMRES)
+        self.solver.getPC().setType(PETSc.PC.Type.HYPRE)
+        self.solver.setTolerances(rtol=1e-6, atol=1e-10, max_it=1000)
+
+    def _solve(self, L: Form) -> None:
+        self.A.zeroEntries()
+        assemble_matrix(self.A, self.a)
+        self.A.assemble()
+        self.solver.setOperators(self.A)
+
+        with self.b.localForm() as loc_b:
+            loc_b.set(0)
+        assemble_vector(self.b, L)
+        self.b.ghostUpdate(
+            addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE
+        )
+
+        self.solver.solve(self.b, self.uh.x.petsc_vec)
+        self.uh.x.scatter_forward()
 
 
 def homogeneous_boundary(domain, space, dim, rank_dimension):
@@ -3570,7 +3599,7 @@ def runDP(
             # Reinitialization
             if reinit_step and iter > start_to_check:
                 if iter % reinit_step == 0:
-                    cls_rein.run(phi, rein_steps, rein_end)
+                    cls_rein.run(rein_steps, rein_end)
 
             [p.solve() for p in ste_pbs]
             comm.barrier()
@@ -3914,7 +3943,7 @@ def runTP(
             # Reinitialization
             if reinit_step and iter > start_to_check:
                 if iter % reinit_step == 0:
-                    cls_rein.run(phi, rein_steps, rein_end)
+                    cls_rein.run(rein_steps, rein_end)
             phi_vls = phi.x.array[:]
         else:
             phi_vls = None
@@ -4231,7 +4260,7 @@ def runMP(
             # Reinitialization
             if reinit_step and iter > start_to_check:
                 if iter % reinit_step == 0:
-                    cls_rein.run(phi, rein_steps, rein_end)
+                    cls_rein.run(rein_steps, rein_end)
             phi_vls_loc = phi.x.array[:]
         else:
             phi_vls_loc = None
