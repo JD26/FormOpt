@@ -44,6 +44,8 @@ from dolfinx.mesh import (
     locate_entities_boundary,
     exterior_facet_indices,
     meshtags,
+    create_cell_partitioner,
+    GhostMode
 )
 
 from dolfinx.fem.petsc import (
@@ -70,6 +72,7 @@ from dolfinx.fem import (
     form,
     functionspace,
     dirichletbc,
+    Expression as Expr_from_fem
 )
 
 from ufl import (
@@ -153,6 +156,11 @@ class Model(ABC):
         Space of functions for the solution and test functions.
     path : Path
         Test path to save the results.
+    uses_indicator : bool, default=False
+        If True, the methods that build the equations
+        (pde, adjoint, cost, constraint, derivative, derivative_facet)
+        receive the characteristic function of the level set (DG0)
+        instead of the level set function (P1).
 
     Methods
     -------
@@ -169,6 +177,8 @@ class Model(ABC):
     bilinear_form(velocity_func: Function | Argument, test_func: Function | Argument) -> Tuple[Expr, bool]
         Bilinear form to compute the velocity field.
     """
+
+    uses_indicator = False
 
     @abstractmethod
     def __init__(self, dim: int, domain: Mesh, space: FunctionSpace, path: Path):
@@ -395,6 +405,16 @@ class Model(ABC):
             should be applied (True) or not (False).
         """
         pass
+
+    def derivative_facet(
+        self, level_set_func: Function, states: List[Function | List[Function]], adjoints: List[Function | List[Function]]
+    ) -> None | Tuple[Expr, Expr]:
+        """
+        Derivative components on the interface Gamma_h (interior facets).
+        Returns (S0_F, S1_F) such that the facet contribution is
+        int_{Gamma_h} S0_F . xi + S1_F : D xi, or None if there is none.
+        """
+        return None
 
     def __verification(self, required_attrs: List[str]) -> None:
         for attr in required_attrs:
@@ -745,6 +765,20 @@ class Model(ABC):
             random_pars,
         )
 
+
+class Indicator:
+
+    def __init__(self, domain: Mesh, phi: Function) -> None:
+        self.phi = phi
+        self.chi = Function(functionspace(domain, ("DG", 0)))
+        self.expr = Expr_from_fem(
+            conditional(lt(self.phi, 0.0), 1.0, 0.0),
+            self.chi.function_space.element.interpolation_points(),
+        )                                                  
+
+    def run(self) -> None:
+        self.chi.interpolate(self.expr)                    
+        self.chi.x.scatter_forward()
 
 def _register(kind, name):
     def decorator(func):
@@ -1521,8 +1555,8 @@ def read_gmsh(
         Integer tags associated with mesh facets (co-dimension 1 entities).
     """
     # Possibly for phifem
-    # partitioner=create_cell_partitioner(GhostMode.shared_facet)
-    return gmshio.read_from_msh(filename, comm=comm, gdim=dim)
+    partitioner=create_cell_partitioner(GhostMode.shared_facet)
+    return gmshio.read_from_msh(filename, comm=comm, gdim=dim, partitioner=partitioner)
 
 
 def create_domain_2d_DP(
@@ -1934,6 +1968,7 @@ class Velocity:
         biform: Callable[[Argument, Argument], Tuple[Expr, bool]],
         S0: Expr,
         S1: Expr,
+        S_F = None
     ) -> None:
         """
         Sets up the linear system for the velocity.
@@ -1966,7 +2001,14 @@ class Velocity:
 
         b, dirbc = biform(th, xi)
         self.biform = form(b)
-        self.liform = form(-(dot(S0, xi) + inner(S1, grad(xi))) * dx)
+        
+        rhs = (dot(S0, xi) + inner(S1, grad(xi))) * dx
+        if S_F is not None:
+            S0_F, S1_F = S_F
+            dS = Measure("dS", domain=domain)
+            rhs += (dot(S0_F, xi('+')) + inner(S1_F, grad(xi)('+'))) * dS
+        self.liform = form(-rhs)
+        
         self.bc = self._velocity_bcs(dirbc, domain, space, dim)
         self._setup_solver(domain.comm)
 
@@ -3288,8 +3330,14 @@ def runDP(
     tht = Function(sp_vlty)
     tht.name = "tht"
 
+    # Characteristic function of phi
+    cls_indi = None
+    if model.uses_indicator:
+        cls_indi = Indicator(domain, phi)
+    shape_func = cls_indi.chi if cls_indi is not None else phi
+    
     # State equations/functions
-    ste_eqs = model.pde(phi)
+    ste_eqs = model.pde(shape_func)
     nbr_ste = len(ste_eqs)
     #ste_fcs = [Function(model.space) for _ in range(nbr_ste)]
     #for i in range(nbr_ste):
@@ -3386,7 +3434,7 @@ def runDP(
             )
 
     # Adjoint equations/functions
-    adj_eqs = model.adjoint(phi, ste_fcs)
+    adj_eqs = model.adjoint(shape_func, ste_fcs)
     nbr_adj = len(adj_eqs)
 
     if nbr_adj > 0:
@@ -3467,13 +3515,13 @@ def runDP(
             tosave.add_qtty_names(qs_names)
 
     # Cost functional
-    J = form(model.cost(phi, ste_fcs))
+    J = form(model.cost(shape_func, ste_fcs))
     # Derivative components
-    S0_cts, S1_cts = model.derivative(phi, ste_fcs, adj_fcs)
+    S0_cts, S1_cts = model.derivative(shape_func, ste_fcs, adj_fcs)
     S0 = S0_cts[0]
     S1 = S1_cts[0]
     # Equality constraints
-    eq_ctrs = model.constraint(phi, ste_fcs)
+    eq_ctrs = model.constraint(shape_func, ste_fcs)
     nbr_ctr = len(eq_ctrs)
     if nbr_ctr > 0:
         # Compilation of the constraints
@@ -3488,7 +3536,8 @@ def runDP(
     nDJ = form((model.bilinear_form(tht, tht))[0])
 
     # To calculate the velocity field
-    cls_vlty = Velocity(dim, domain, sp_vlty, tht, model.bilinear_form, S0, S1)
+    S_F = model.derivative_facet(shape_func, ste_fcs, adj_fcs)
+    cls_vlty = Velocity(dim, domain, sp_vlty, tht, model.bilinear_form, S0, S1, S_F)
 
     # To calculate the level set function
     cls_lset = Level(domain, sp_lset, phi, tht, diam2, smooth)
@@ -3504,6 +3553,8 @@ def runDP(
     start_solve = MPI.Wtime()
 
     phi.interpolate(model._get_initial_level())
+    if cls_indi is not None:
+        cls_indi.run()
 
     [p.solve() for p in ste_pbs]
     comm.Barrier()
@@ -3598,7 +3649,10 @@ def runDP(
             if reinit_step and iter > start_to_check:
                 if iter % reinit_step == 0:
                     cls_rein.run(rein_steps, rein_end)
-
+            
+            if cls_indi is not None:
+                cls_indi.run()
+            
             [p.solve() for p in ste_pbs]
             comm.barrier()
             # save_info_solver.add()

@@ -25,7 +25,7 @@ from ufl import (
     det,
     inv,
     tr,
-    ln,
+    jump,
 )
 
 
@@ -1376,3 +1376,81 @@ class NHK(Model):
             B += 1e4 * sb * dot(th, xi) * self.dx
 
         return B, False
+
+
+class Compliance_experimental(Model):
+    
+    uses_indicator = True
+
+    def __init__(self, dim, domain, space, g, ds_g, dir_bcs, vol, path):
+
+        self.dim = dim
+        self.domain = domain
+        self.space = space
+        self.path = path
+
+        self.dx = Measure("dx", domain=domain)
+        self.ds = Measure("ds", domain=domain)
+        self.dS = Measure("dS", domain=domain)
+        self.g = as_vector(g)
+        self.ds_g = ds_g
+        self.bc = dir_bcs
+        self.vol = vol
+        self.sub = []
+        self.bc_neu = None
+
+        E, nu = 200.0, 0.3
+        lmbda = E * nu / (1.0 + nu) / (1.0 - 2.0 * nu)
+        mu = E / 2.0 / (1.0 + nu)
+
+        self.zero_vec = as_vector(dim * [0.0])
+        self.Id = Identity(dim)
+        self.epsilon = lambda w: sym(grad(w))
+        self.sigma = lambda w: lmbda * nabla_div(w) * self.Id + 2.0 * mu * sym(grad(w))
+        self.A = lambda chi: chi + 1e-3 * (1.0 - chi)
+
+        self.alpha = 0.3
+        self.beta = 0.005
+
+    def pde(self, chi):
+        u, v = TrialFunction(self.space), TestFunction(self.space)
+        su, ev = self.sigma(u), self.epsilon(v)
+        wf = self.A(chi) * inner(su, ev) * self.dx - dot(self.g, v) * self.ds_g
+        return [(wf, self.bc)]
+
+    def adjoint(self, chi, U):
+        return []
+
+    def cost(self, chi, U):
+        u = U[0]
+        cf = dot(self.g, u) * self.ds_g
+        cf += self.alpha * chi * self.dx
+        cf += self.beta * abs(jump(chi)) * self.dS
+        return  cf
+
+    def constraint(self, chi, U):
+        return []
+
+    def derivative(self, chi, U, P):
+        u = U[0]
+        su, eu = self.sigma(u), self.epsilon(u)
+        S0_J = self.zero_vec
+        S1_J = self.A(chi)*(2.0 * grad(u).T * su - inner(su, eu) * self.Id)
+        S1_J += self.alpha * chi * self.Id
+        return (S0_J, []), (S1_J, [])
+
+    def derivative_facet(self, chi, U, P):
+        n = FacetNormal(self.domain)
+        S0_F = self.zero_vec
+        S1_F = self.beta * abs(jump(chi)) * (self.Id - outer(n('+'), n('+')))
+        return S0_F, S1_F
+
+    def bilinear_form(self, th, xi):
+        nv = FacetNormal(self.domain)
+        B = dot(th, xi) * self.dx
+        B += 0.1 * inner(grad(th), grad(xi)) * self.dx
+        B += 1e4 * dot(th, nv) * dot(xi, nv) * self.ds
+        for sb in self.sub:
+            B += 1e4 * sb * dot(th, xi) * self.dx
+        return B, self.bc_neu
+

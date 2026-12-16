@@ -13,6 +13,7 @@ from models import (
     SVK,
     NHK,
     CompliancePenalty,
+    Compliance_experimental
 )
 
 import numpy as np
@@ -64,6 +65,82 @@ test_44 : Symmetric cantilever 3D - Data Parallelism (4 process)
 test_45 : Symmetric Cantilever 2D with several Ersatz material
 test_70 :  L-Bracket - Linear
 """
+
+
+def test_00():
+
+    test_name = "Symmetric Cantilever 2D"
+    test_path = Path("../results/t00/")
+    dim = 2
+    rank_dim = 2
+    mesh_size = 0.01
+
+    vertices = np.array(
+        [(0.0, 0.0), (2.0, 0.0), (2.0, 0.46), (2.0, 0.54), (2.0, 1.0), (0.0, 1.0)]
+    )
+
+    dir_idx, dir_mkr = [6], 1
+    neu_idx, neu_mkr = [3], 2
+    boundary_parts = [(dir_idx, dir_mkr, "dir"), (neu_idx, neu_mkr, "neu")]
+
+    # Create gmsh domain for Data Parallelism
+    output = fop.create_domain_2d_DP(
+        vertices, boundary_parts, mesh_size, path=test_path, plot=False
+    )
+
+    domain, nbr_tri, boundary_tags = output
+
+    if rank == 0:
+        print("\n\t" + test_name + "\n")
+        print(f"> Path = {test_path}")
+        print(f"> Nbr of triangles = {nbr_tri}")
+
+    # Space for the PDE solution
+    space = fop.create_space(domain, "CG", rank_dim)
+
+    # Dirichlet condition
+    dirichlet_bcs = fop.homogeneous_dirichlet(
+        domain, space, boundary_tags, [dir_mkr], rank_dim
+    )
+
+    # Boundary to force application
+    ds_g = fop.marked_ds(domain, boundary_tags, [neu_mkr])
+
+    area = 1.0
+    g = (0.0, -15.0)
+    md = Compliance_experimental(dim, domain, space, g, ds_g[0], dirichlet_bcs, area, test_path)
+    md.bc_neu = (boundary_tags, [2])
+    @fop.region_of(domain)
+    def sub_domain(x):
+        ineqs = [x[1] - 0.44, 0.56 - x[1], x[0] - 1.9]
+        return ineqs
+
+    md.sub = [sub_domain.expression()]
+
+    hx = 1.4 / 2.0
+    centers = []
+    # x = 0
+    centers += [(0.0, 0.25), (0.0, 0.5), (0.0, 0.75)]
+    # x = 2
+    centers += [(2.0, 0.35), (2.0, 0.65), (2.0, 0.0), (2.0, 1.0)]
+
+    for y in [0.0, 0.5, 1.0]:
+        centers += [(0.3 + i * hx, y) for i in range(3)]
+
+    for y in [0.25, 0.75]:
+        centers += [(0.3 + hx * (i + 0.5), y) for i in range(2)]
+
+    centers = np.array(centers)
+    radii = np.repeat(0.08, centers.shape[0])
+    md.create_initial_level(centers, radii)
+    md.runDP(
+        niter=200,
+        cost_tol =1e-3,
+        dfactor=1e-2,
+        reinit_step=4,
+        reinit_pars=(6, 0.01),
+        smooth=True,
+    )
 
 
 def test_01():
@@ -4859,6 +4936,7 @@ def test_71():
                 random_pars=(26, 0.075))
 
 test_functions = {
+    "00": test_00,
     "01": test_01,
     "02": test_02,
     "03": test_03,
