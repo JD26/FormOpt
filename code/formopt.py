@@ -45,7 +45,8 @@ from dolfinx.mesh import (
     exterior_facet_indices,
     meshtags,
     create_cell_partitioner,
-    GhostMode
+    GhostMode,
+    compute_incident_entities,
 )
 
 from dolfinx.fem.petsc import (
@@ -72,7 +73,9 @@ from dolfinx.fem import (
     form,
     functionspace,
     dirichletbc,
-    Expression as Expr_from_fem
+    Expression as Expr_from_fem,
+    compute_integration_domains,
+    IntegralType,
 )
 
 from ufl import (
@@ -96,7 +99,8 @@ from ufl import (
     Constant as uflConst,
     jump,
     avg,
-    FacetNormal
+    FacetNormal,
+    le,
 )
 
 from ufl.argument import Argument
@@ -204,14 +208,27 @@ class Model(ABC):
                 cls._to_eval[attr._kind][attr._name] = attr
 
     @abstractmethod
-    def pde(
-        self, level_set_func: Function
-    ) -> (
+    def pde(self, level_set_func: Function) -> (
         List[Tuple[Expr, Sequence[DirichletBC]]]
         | List[Tuple[Expr, Sequence[DirichletBC], Expr, Coefficient, GenericFunc]]
-        | List[Tuple[Expr, Sequence[DirichletBC], Expr, Coefficient, GenericFunc, tuple[uflConst, int]]]
+        | List[
+            Tuple[
+                Expr,
+                Sequence[DirichletBC],
+                Expr,
+                Coefficient,
+                GenericFunc,
+                tuple[uflConst, int],
+            ]
+        ]
         | List[Tuple[Expr, List[DirichletBC], Tuple[Coefficient, GenericFunc, int]]]
-        | List[Tuple[Expr, List[DirichletBC], Tuple[Coefficient, GenericFunc, Coefficient, List[Function]]]]
+        | List[
+            Tuple[
+                Expr,
+                List[DirichletBC],
+                Tuple[Coefficient, GenericFunc, Coefficient, List[Function]],
+            ]
+        ]
     ):
         """
         Weak form of the partial differential equations.
@@ -262,7 +279,13 @@ class Model(ABC):
     ) -> (
         List[Tuple[Expr, Sequence[DirichletBC]]]
         | List[Tuple[Expr, List[DirichletBC], Tuple[Coefficient, GenericFunc, int]]]
-        | List[Tuple[Expr, List[DirichletBC], Tuple[Coefficient, GenericFunc, Coefficient, List[Function]]]]
+        | List[
+            Tuple[
+                Expr,
+                List[DirichletBC],
+                Tuple[Coefficient, GenericFunc, Coefficient, List[Function]],
+            ]
+        ]
     ):
         """
         Weak form of the adjoint equations.
@@ -301,7 +324,9 @@ class Model(ABC):
         pass
 
     @abstractmethod
-    def cost(self, level_set_func: Function, states: List[Function | List[Function]]) -> Expr:
+    def cost(
+        self, level_set_func: Function, states: List[Function | List[Function]]
+    ) -> Expr:
         """
         Cost functional `J`.
 
@@ -346,7 +371,10 @@ class Model(ABC):
 
     @abstractmethod
     def derivative(
-        self, level_set_func: Function, states: List[Function | List[Function]], adjoints: List[Function | List[Function]]
+        self,
+        level_set_func: Function,
+        states: List[Function | List[Function]],
+        adjoints: List[Function | List[Function]],
     ) -> Tuple[Tuple[Expr, List[Expr]], Tuple[Expr, List[Expr]]]:
         """
         Derivative components of the cost functional `J` and
@@ -407,7 +435,10 @@ class Model(ABC):
         pass
 
     def derivative_facet(
-        self, level_set_func: Function, states: List[Function | List[Function]], adjoints: List[Function | List[Function]]
+        self,
+        level_set_func: Function,
+        states: List[Function | List[Function]],
+        adjoints: List[Function | List[Function]],
     ) -> None | Tuple[Expr, Expr]:
         """
         Derivative components on the interface Gamma_h (interior facets).
@@ -766,6 +797,220 @@ class Model(ABC):
         )
 
 
+def cell_values_from_chi(chi: Function) -> np.ndarray:
+    """
+    Values of the characteristic function on each local cell.
+
+    The characteristic function chi is a DG0 function with value 1
+    in Omega and 0 outside. This function returns its value on every
+    cell of the local process, owned and ghost, as an integer array.
+
+    **Thanks to Giovanna Andrade for providing this function.**
+
+    Parameters
+    ----------
+    chi : Function
+        Characteristic function in a DG0 space. Its ghost values must
+        be up to date (call chi.x.scatter_forward() after any change).
+
+    Returns
+    -------
+    np.ndarray of int32
+        Value of chi (0 or 1) on each local cell, indexed by the local
+        cell index: owned cells first, then ghost cells.
+
+    Notes
+    -----
+    Ghost cells are included because, in parallel, an interface facet
+    on the boundary between two processes has one of its two cells
+    as a ghost.
+    """
+
+    V0 = chi.function_space
+    tdim = V0.mesh.topology.dim
+    imap = V0.mesh.topology.index_map(tdim)
+    num_cells = imap.size_local + imap.num_ghosts
+    dofs = V0.dofmap.list[:num_cells, 0]
+    return np.rint(chi.x.array[dofs]).astype(np.int32)
+
+
+def tag_internal_boundary(
+    msh: Mesh, cell_values: np.ndarray, tag0: int = 0, tag1: int = 1
+) -> np.ndarray:
+    """
+    Facets that separate cells with value tag0 from cells with value tag1.
+
+    A facet belongs to the interface if it is incident to at least one
+    cell of each group. Since an interior facet has exactly two cells,
+    these are the facets with one cell on each side.
+
+    **Thanks to Giovanna Andrade for providing this function.**
+
+    Parameters
+    ----------
+    msh : Mesh
+        Problem domain.
+    cell_values : np.ndarray of int32
+        Value on each local cell, owned and ghost, as returned by
+        cell_values_from_chi.
+    tag0 : int, default=0
+        Cell value outside Omega.
+    tag1 : int, default=1
+        Cell value inside Omega.
+
+    Returns
+    -------
+    np.ndarray of int32
+        Sorted, unique local indices (owned and ghost) of the interface
+        facets.
+    """
+
+    tdim = msh.topology.dim
+    msh.topology.create_connectivity(tdim, tdim - 1)
+    cells0 = np.flatnonzero(cell_values == tag0).astype(np.int32)
+    cells1 = np.flatnonzero(cell_values == tag1).astype(np.int32)
+    facets0 = compute_incident_entities(msh.topology, cells0, tdim, tdim - 1)
+    facets1 = compute_incident_entities(msh.topology, cells1, tdim, tdim - 1)
+    return np.intersect1d(facets0, facets1).astype(np.int32)
+
+
+def interface_integration_entities(
+    msh: Mesh, facets: np.ndarray, cell_values: np.ndarray
+) -> np.ndarray:
+    """
+    Integration entities of an interior facet integral over the interface,
+    ordered so that the '+' side is always the cell inside Omega.
+
+    Each interface facet is described by four integers,
+    (cell0, local_facet0, cell1, local_facet1), and UFL treats cell0 as
+    the '+' side. The pairs are swapped where needed so that cell0 is
+    the cell with the larger value (inside Omega). Hence, in a form,
+    n('+') is the outward unit normal of Omega and f('+') is the value
+    of f from inside Omega.
+
+    **Thanks to Giovanna Andrade for providing this function.**
+
+    Parameters
+    ----------
+    msh : Mesh
+        Problem domain. In parallel, it must be created with
+        GhostMode.shared_facet.
+    facets : np.ndarray of int32
+        Sorted, unique local facet indices, as returned by
+        tag_internal_boundary.
+    cell_values : np.ndarray of int32
+        Value on each local cell, owned and ghost, as returned by
+        cell_values_from_chi.
+
+    Returns
+    -------
+    np.ndarray of int32
+        Flattened integration entities of the owned interface facets,
+        ready to be passed to create_form for an interior facet integral.
+
+    Notes
+    -----
+    compute_integration_domains keeps only the facets owned by this
+    process, so each facet is integrated exactly once in parallel.
+    The cells of a pair may still be ghost cells, which is why
+    cell_values must include them.
+    """
+
+    tdim = msh.topology.dim
+    msh.topology.create_connectivity(tdim - 1, tdim)
+    msh.topology.create_connectivity(tdim, tdim - 1)
+    ents = compute_integration_domains(
+        IntegralType.interior_facet, msh.topology, facets, tdim - 1
+    )
+    ents = np.asarray(ents, dtype=np.int32).reshape(-1, 4).copy()
+    swap = cell_values[ents[:, 0]] < cell_values[ents[:, 2]]
+    ents[swap] = ents[swap][:, [2, 3, 0, 1]]
+    return ents.flatten()
+
+
+def interface_entities(domain: Mesh, chi: Function) -> np.ndarray:
+    """
+    Integration entities of the interface Gamma_h between the cells
+    with chi = 1 (Omega) and chi = 0, with the '+' side inside Omega.
+
+    Parameters
+    ----------
+    domain : Mesh
+        Problem domain (GhostMode.shared_facet in parallel).
+    chi : Function
+        Characteristic function in DG0, with up-to-date ghost values
+        (as kept by Indicator.run()).
+
+    Returns
+    -------
+    np.ndarray of int32
+        Flattened interior facet integration entities, to be passed to
+        create_form with the subdomain id used in the compiled form.
+    """
+    cell_values = cell_values_from_chi(chi)
+    int_facets = tag_internal_boundary(domain, cell_values)
+    return interface_integration_entities(domain, int_facets, cell_values)
+
+
+def ds_from_phi(
+    domain: Mesh, phi: Function, tol: float = 1e-6, marker: int = 1
+) -> Measure:
+    """
+    Interior facet measure on the interface Gamma_h of the level set phi.
+
+    Omega_h is the union of the cells where phi, evaluated at the cell
+    barycenter, satisfies phi <= tol. Gamma_h is the set of interior facets
+    between a cell of Omega_h and a cell outside it. The '+' side of each
+    facet is the cell inside Omega_h, so in a form n('+') is the outward
+    unit normal of Omega_h and f('+') is the value of f from inside.
+
+     **Thanks to Giovanna Andrade for providing this function.**
+
+    Parameters
+    ----------
+    domain : Mesh
+        Problem domain. In parallel, it must be created with
+        GhostMode.shared_facet.
+    phi : Function
+        Level set function (P1).
+    tol : float, default=1e-6
+        Threshold: a cell is inside Omega_h if phi(barycenter) <= tol.
+        Note that the class Indicator uses phi < 0.
+    marker : int, default=1
+        Subdomain id of the measure.
+
+    Returns
+    -------
+    Measure
+        dS measure restricted to Gamma_h: f * ds_in integrates only over
+        the interface.
+
+    Notes
+    -----
+    The integration entities are stored in the measure, so every form
+    that uses it must be built again with form() whenever phi changes.
+    Intended for occasional use (e.g. post-processing), not inside the
+    optimization loop.
+    """
+
+    V0 = functionspace(domain, ("DG", 0))
+    chi = Function(V0)
+    chi.interpolate(
+        Expr_from_fem(
+            conditional(le(phi, tol), 1.0, 0.0), V0.element.interpolation_points()
+        )
+    )
+    chi.x.scatter_forward()
+
+    int_entities = interface_entities(domain, chi)
+    return Measure(
+        "dS",
+        domain=domain,
+        subdomain_data=[(marker, int_entities)],
+        subdomain_id=marker,
+    )
+
+
 class Indicator:
 
     def __init__(self, domain: Mesh, phi: Function) -> None:
@@ -774,11 +1019,12 @@ class Indicator:
         self.expr = Expr_from_fem(
             conditional(lt(self.phi, 0.0), 1.0, 0.0),
             self.chi.function_space.element.interpolation_points(),
-        )                                                  
+        )
 
     def run(self) -> None:
-        self.chi.interpolate(self.expr)                    
+        self.chi.interpolate(self.expr)
         self.chi.x.scatter_forward()
+
 
 def _register(kind, name):
     def decorator(func):
@@ -1555,7 +1801,7 @@ def read_gmsh(
         Integer tags associated with mesh facets (co-dimension 1 entities).
     """
     # Possibly for phifem
-    partitioner=create_cell_partitioner(GhostMode.shared_facet)
+    partitioner = create_cell_partitioner(GhostMode.shared_facet)
     return gmshio.read_from_msh(filename, comm=comm, gdim=dim, partitioner=partitioner)
 
 
@@ -1968,7 +2214,7 @@ class Velocity:
         biform: Callable[[Argument, Argument], Tuple[Expr, bool]],
         S0: Expr,
         S1: Expr,
-        S_F = None
+        S_F=None,
     ) -> None:
         """
         Sets up the linear system for the velocity.
@@ -2001,21 +2247,21 @@ class Velocity:
 
         b, dirbc = biform(th, xi)
         self.biform = form(b)
-        
+
         rhs = (dot(S0, xi) + inner(S1, grad(xi))) * dx
         if S_F is not None:
             S0_F, S1_F = S_F
             dS = Measure("dS", domain=domain)
-            rhs += (dot(S0_F, xi('+')) + inner(S1_F, grad(xi)('+'))) * dS
+            rhs += (dot(S0_F, xi("+")) + inner(S1_F, grad(xi)("+"))) * dS
         self.liform = form(-rhs)
-        
+
         self.bc = self._velocity_bcs(dirbc, domain, space, dim)
         self._setup_solver(domain.comm)
 
     def run(self) -> None:
         """
         Solve the velocity equation.
-        
+
         The matrix and the solver were created once in _setup_solver().
         Here, only the right-hand side is re-assembled,
         with the current values of S0 and S1,
@@ -2037,7 +2283,7 @@ class Velocity:
         with self.b.localForm() as loc_b:
             loc_b.set(0)
         assemble_vector(self.b, self.liform)
-        
+
         apply_lifting(self.b, [self.biform], [self.bc])
         self.b.ghostUpdate(
             addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE
@@ -2056,7 +2302,7 @@ class Velocity:
         so the matrix is assembled here only once
         with the Dirichlet conditions.
         The class method run() only re-assembles the right-hand side.
-        The previous velocity is used as initial guess. 
+        The previous velocity is used as initial guess.
 
         *Note on the choice of the solver:*
         The bilinear forms defined in the models are
@@ -2069,7 +2315,7 @@ class Velocity:
         orthogonalizes a growing Krylov basis.
         HYPRE (BoomerAMG) provides the preconditioner.
         If a model defines a non-symmetric bilinear form, CG is no
-        longer valid and GMRES must be used instead.       
+        longer valid and GMRES must be used instead.
 
         Parameters
         ----------
@@ -2089,7 +2335,7 @@ class Velocity:
         self.solver.setInitialGuessNonzero(True)
 
     def _velocity_bcs(self, dirbc, domain, space, dim):
-        
+
         # True or False: theta = 0 on the whole boundary (H_0^1)
         # or no condition, i.e. natural homogeneous Neumann (H^1)
         if isinstance(dirbc, bool):
@@ -2138,7 +2384,7 @@ class Level:
         tht: Function,
         diam2: float,
         smooth: bool,
-        bcs: List[DirichletBC] = []
+        bcs: List[DirichletBC] = [],
     ) -> None:
         """
         Set up the iterative method to solve the level set equation.
@@ -2161,7 +2407,7 @@ class Level:
         bcs : List[DirichletBC], optional
             Dirichlet boundary conditions.
         """
-        
+
         self.phi = phi
         self.bcs = bcs
         self.domain = domain
@@ -2171,8 +2417,8 @@ class Level:
         u = TrialFunction(space)
         v = TestFunction(space)
 
-		# --------------------------------------------------
-		# Continuous Interior Penalty (CIP) + Crank–Nicolson
+        # --------------------------------------------------
+        # Continuous Interior Penalty (CIP) + Crank–Nicolson
         # Clever and costly method
         # n = FacetNormal(domain)
         # dS = Measure("dS", domain=domain)
@@ -2199,13 +2445,12 @@ class Level:
         # L = self.phi * v * dx - (self.dt / 2.0) * (
         #     transport(self.phi, v) + penalty(self.phi, v)
         # )
-        
+
         # Add diffusion
         # if smooth:
         #     a += (self.dt / 2.0) * diam2 * dot(grad(u), grad(v)) * dx
         #     L -= (self.dt / 2.0) * diam2 * dot(grad(phi), grad(v)) * dx
 
-        
         # ------------------------------------------------------------
         # Taylor-Galerkin (one-step, second order): explicit transport
         # Simple and fast method
@@ -2221,7 +2466,7 @@ class Level:
 
         # # Add diffusion (implicit, keeps a independent of phi)
         # if smooth:
-        #     a += self.dt * diam2 * dot(grad(u), grad(v)) * dx		
+        #     a += self.dt * diam2 * dot(grad(u), grad(v)) * dx
 
         # Petrov-Galerkin test function
         tau = 2.0 * sqrt(1.0 / self.dt**2 + dot(tht, tht) / diam2)
@@ -2235,11 +2480,11 @@ class Level:
         if smooth:
             a += (self.dt / 2.0) * diam2 * dot(grad(u), grad(v)) * dx
             L -= (self.dt / 2.0) * diam2 * dot(grad(phi), grad(v)) * dx
-        
+
         # Pre-compilation
         self.a = form(a)
         self.L = form(L)
-        
+
         self._setup_solver(domain.comm)
 
     def run(self, steps: int, tend: float) -> None:
@@ -2259,13 +2504,13 @@ class Level:
             Final time.
         """
         self.dt.value = tend / steps
-        
+
         # Re-assemble the matrix values in the existing object
         self.A.zeroEntries()
         assemble_matrix(self.A, self.a, bcs=self.bcs)
         self.A.assemble()
         self.solver.setOperators(self.A)
-            
+
         for _ in range(steps):
             with self.b.localForm() as loc_b:
                 loc_b.set(0)
@@ -2281,8 +2526,8 @@ class Level:
             # content of phi (phi^n, thanks to setInitialGuessNonzero)
             # and overwrite it with the solution phi^{n+1}
             self.solver.solve(self.b, self.phi.x.petsc_vec)
-            self.phi.x.scatter_forward()		
-            
+            self.phi.x.scatter_forward()
+
     def _setup_solver(self, comm: MPI.Comm) -> None:
         """
         Create the PETSc objects (matrix, vector and Krylov solver)
@@ -2294,7 +2539,7 @@ class Level:
         comm : MPI.Comm
             MPI communicator of the domain.
         """
-        
+
         self.A = create_matrix(self.a)
         self.b = create_vector(self.L)
 
@@ -2357,12 +2602,12 @@ class Reinit:
         diam2 : float
             Square of the mesh diameter.
         """
-        
+
         self.phi = phi
-        
+
         self.dt = const(domain, 0.0)
         dx = Measure("dx", domain=domain)
-        
+
         self.phi_ini = Function(space)
         self.phi_prev = Function(space)
         self.uh = Function(space)
@@ -2400,7 +2645,7 @@ class Reinit:
         L0 += (self.phi_ini - self.dt * H(grad(self.phi_ini))) * new_v * dx
         # Add diffusion
         L0 -= self.dt * diam2 * dot(grad(self.phi_ini), grad(v)) * dx
-        
+
         self.a = form(a)
         self.L0 = form(L0)
         self.L = form(L)
@@ -2424,21 +2669,21 @@ class Reinit:
 
         self.dt.value = tend / steps
         self.phi_ini.x.array[:] = self.phi.x.array[:]
-        self.phi_prev.x.array[:] = self.phi.x.array[:] 
-        
-		# ini guess iter solver
+        self.phi_prev.x.array[:] = self.phi.x.array[:]
+
+        # ini guess iter solver
         self.uh.x.array[:] = self.phi.x.array[:]
-        
+
         self._solve(self.L0)
         self.phi.x.array[:] = self.uh.x.array[:]
 
-        for _ in range(steps-1):
+        for _ in range(steps - 1):
             self._solve(self.L)
             self.phi_prev.x.array[:] = self.phi.x.array[:]
             self.phi.x.array[:] = self.uh.x.array[:]
-            
+
     def _setup_solver(self, comm: MPI.Comm) -> None:
-        
+
         self.A = create_matrix(self.a)
         self.b = create_vector(self.L)
 
@@ -2446,9 +2691,9 @@ class Reinit:
         self.solver.setType(PETSc.KSP.Type.GMRES)
         self.solver.getPC().setType(PETSc.PC.Type.HYPRE)
         self.solver.setTolerances(rtol=1e-6, atol=1e-10, max_it=1000)
-        
+
         # ini guess iter solver
-        self.solver.setInitialGuessNonzero(True) 
+        self.solver.setInitialGuessNonzero(True)
 
     def _solve(self, L: Form) -> None:
         self.A.zeroEntries()
@@ -3244,14 +3489,18 @@ def make_solve_ste(solvers, aux_fcs, u0):
         aux_fcs[0].interpolate(u0)
         for solver in solvers:
             solver.solve()
+
     return solve
+
 
 def make_solve_adj(solvers, aux_adj, pN):
     def solve():
         aux_adj[-1].interpolate(pN)
         for solver in solvers:
             solver.solve()
+
     return solve
+
 
 def runDP(
     model: Model,
@@ -3335,12 +3584,12 @@ def runDP(
     if model.uses_indicator:
         cls_indi = Indicator(domain, phi)
     shape_func = cls_indi.chi if cls_indi is not None else phi
-    
+
     # State equations/functions
     ste_eqs = model.pde(shape_func)
     nbr_ste = len(ste_eqs)
-    #ste_fcs = [Function(model.space) for _ in range(nbr_ste)]
-    #for i in range(nbr_ste):
+    # ste_fcs = [Function(model.space) for _ in range(nbr_ste)]
+    # for i in range(nbr_ste):
     #    ste_fcs[i].name = "u" + str(i)
 
     # Solvers creation
@@ -3373,12 +3622,14 @@ def runDP(
                 for k in range(1, N + 1):
                     true_wk = replace(weak_form, {u_prev: aux_ste[k - 1]})
                     bi, li = system(true_wk)
-                    solvers_ste.append(create_solver(form(bi), form(li), bcs, aux_ste[k]))
-                
+                    solvers_ste.append(
+                        create_solver(form(bi), form(li), bcs, aux_ste[k])
+                    )
+
             else:
                 # time-dependent source
                 u_prev, u_init, source, sfuncs = time_data
-                N = len(sfuncs)-1
+                N = len(sfuncs) - 1
 
                 aux_ste = [Function(model.space) for _ in range(N + 1)]
                 for k, fck in enumerate(aux_ste):
@@ -3387,11 +3638,17 @@ def runDP(
 
                 solvers_ste = []
                 for k in range(1, N + 1):
-                    true_wk = replace(weak_form, {u_prev: aux_ste[k - 1], source: sfuncs[k]})
+                    true_wk = replace(
+                        weak_form, {u_prev: aux_ste[k - 1], source: sfuncs[k]}
+                    )
                     bi, li = system(true_wk)
-                    solvers_ste.append(create_solver(form(bi), form(li), bcs, aux_ste[k]))
-                
-            ste_pbs.append(SimpleNamespace(solve=make_solve_ste(solvers_ste, aux_ste, u_init)))
+                    solvers_ste.append(
+                        create_solver(form(bi), form(li), bcs, aux_ste[k])
+                    )
+
+            ste_pbs.append(
+                SimpleNamespace(solve=make_solve_ste(solvers_ste, aux_ste, u_init))
+            )
 
         elif len(ste_problem) == 5:
             # nonlinear: newton with initial guess
@@ -3455,14 +3712,14 @@ def runDP(
                 aux_adj.name = f"p{i}"
                 adj_fcs.append(aux_adj)
                 adj_pbs.append(create_solver(form(bi), form(li), bcs, aux_adj))
-            
+
             elif len(adj_problem) == 3:
                 weak_form, bcs, time_data = adj_problem
 
                 if len(time_data) == 3:
                     # time-independent source
                     p_next, p_final, N = time_data
-                    
+
                     aux_adj = [Function(model.space) for _ in range(N + 1)]
                     for k, fck in enumerate(aux_adj):
                         fck.name = f"p{i}_{k}"
@@ -3472,7 +3729,9 @@ def runDP(
                     for k in range(N - 1, -1, -1):
                         true_wk = replace(weak_form, {p_next: aux_adj[k + 1]})
                         bi, li = system(true_wk)
-                        solvers_adj.append(create_solver(form(bi), form(li), bcs, aux_adj[k]))
+                        solvers_adj.append(
+                            create_solver(form(bi), form(li), bcs, aux_adj[k])
+                        )
 
                 else:
                     # time-dependent source
@@ -3486,11 +3745,17 @@ def runDP(
 
                     solvers_adj = []
                     for k in range(N - 1, -1, -1):
-                        true_wk = replace(weak_form, {p_next: aux_adj[k + 1], source: sfuncs[k]})
+                        true_wk = replace(
+                            weak_form, {p_next: aux_adj[k + 1], source: sfuncs[k]}
+                        )
                         bi, li = system(true_wk)
-                        solvers_adj.append(create_solver(form(bi), form(li), bcs, aux_adj[k]))
-                
-                adj_pbs.append(SimpleNamespace(solve=make_solve_adj(solvers_adj, aux_adj, p_final)))
+                        solvers_adj.append(
+                            create_solver(form(bi), form(li), bcs, aux_adj[k])
+                        )
+
+                adj_pbs.append(
+                    SimpleNamespace(solve=make_solve_adj(solvers_adj, aux_adj, p_final))
+                )
     else:
         adj_fcs = []
 
@@ -3649,10 +3914,10 @@ def runDP(
             if reinit_step and iter > start_to_check:
                 if iter % reinit_step == 0:
                     cls_rein.run(rein_steps, rein_end)
-            
+
             if cls_indi is not None:
                 cls_indi.run()
-            
+
             [p.solve() for p in ste_pbs]
             comm.barrier()
             # save_info_solver.add()

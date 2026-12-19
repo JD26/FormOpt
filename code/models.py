@@ -28,7 +28,6 @@ from ufl import (
     jump,
 )
 
-
 """
 Models:
     Compliance
@@ -202,7 +201,10 @@ class CompliancePenalty(Model):
         su = self.sigma(u)
         eu = self.epsilon(u)
 
-        J = self.A(phi) * (inner(su, eu)) * self.dx + self.alpha *  self.chi(phi) * self.dx
+        J = (
+            self.A(phi) * (inner(su, eu)) * self.dx
+            + self.alpha * self.chi(phi) * self.dx
+        )
 
         return J
 
@@ -219,7 +221,7 @@ class CompliancePenalty(Model):
         S1_J = 2.0 * grad(u).T * su
         S1_J -= inner(su, eu) * self.Id
         S1_J *= self.A(phi)
-        S1_J += self.alpha *  self.chi(phi) * self.Id
+        S1_J += self.alpha * self.chi(phi) * self.Id
 
         S0 = (S0_J, [])
         S1 = (S1_J, [])
@@ -230,14 +232,13 @@ class CompliancePenalty(Model):
 
         nv = FacetNormal(self.domain)
 
-        B =  dot(th, xi) * self.dx
+        B = dot(th, xi) * self.dx
         B += 0.1 * inner(grad(th), grad(xi)) * self.dx
         B += 1e4 * dot(th, nv) * dot(xi, nv) * self.ds
         for sb in self.sub:
             B += 1e4 * sb * dot(th, xi) * self.dx
 
         return B, False
-
 
 
 class CompliancePlus(Model):
@@ -1379,7 +1380,7 @@ class NHK(Model):
 
 
 class Compliance_experimental(Model):
-    
+
     uses_indicator = True
 
     def __init__(self, dim, domain, space, g, ds_g, dir_bcs, vol, path):
@@ -1426,7 +1427,7 @@ class Compliance_experimental(Model):
         cf = dot(self.g, u) * self.ds_g
         cf += self.alpha * chi * self.dx
         cf += self.beta * abs(jump(chi)) * self.dS
-        return  cf
+        return cf
 
     def constraint(self, chi, U):
         return []
@@ -1435,14 +1436,14 @@ class Compliance_experimental(Model):
         u = U[0]
         su, eu = self.sigma(u), self.epsilon(u)
         S0_J = self.zero_vec
-        S1_J = self.A(chi)*(2.0 * grad(u).T * su - inner(su, eu) * self.Id)
+        S1_J = self.A(chi) * (2.0 * grad(u).T * su - inner(su, eu) * self.Id)
         S1_J += self.alpha * chi * self.Id
         return (S0_J, []), (S1_J, [])
 
     def derivative_facet(self, chi, U, P):
         n = FacetNormal(self.domain)
         S0_F = self.zero_vec
-        S1_F = self.beta * abs(jump(chi)) * (self.Id - outer(n('+'), n('+')))
+        S1_F = self.beta * abs(jump(chi)) * (self.Id - outer(n("+"), n("+")))
         return S0_F, S1_F
 
     def bilinear_form(self, th, xi):
@@ -1453,4 +1454,3 @@ class Compliance_experimental(Model):
         for sb in self.sub:
             B += 1e4 * sb * dot(th, xi) * self.dx
         return B, self.bc_neu
-
